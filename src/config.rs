@@ -106,7 +106,7 @@ pub fn fnmatch(pat: &str, name: &str) -> bool {
 
 fn rule_prio(pat: &str) -> i32 {
     if pat.is_empty() { return 200; }
-    if !pat.contains('*') && !pat.contains('?') { return 1000 + pat.len() as i32; }
+    if !pat.contains('*') && !pat.contains('?') && !pat.contains('[') { return 1000 + pat.len() as i32; }
     let nw = pat.chars().filter(|c| !matches!(c, '*' | '?' | '[' | ']')).count() as i32;
     if pat.contains('[') { 500 + nw } else if pat.contains('?') { 300 + nw } else { 100 + nw }
 }
@@ -139,19 +139,26 @@ pub fn parse_entry(entry: &json::JsonValue) -> Option<ParsedEntry> {
     let mut thread_rules = Vec::new();
     if entry["cpuset"]["comm"].is_object() {
         for (cpus, names) in entry["cpuset"]["comm"].entries() {
-            // 空 cpus 键必须跳过：「{p_core}」等占位符在 2 层 SOC 上会展开成
-            // 空字符串，产生 "": [...] 这类规则。若保留，线程名匹配后目标为
-            // 0 核，最终回退到 present_cpus（全核）且 cpuset_dir 为空、不迁
-            // 分组 —— 表现为整个应用完全没被分配
-            if cpus.trim().is_empty() {
-                continue;
-            }
+            // 空 cpus 键：{p_core} 等占位符在 2 层 SOC 上会展开成空字符串。
+            // 直接丢弃会让渲染/解码线程规则整片失效（退回 other 小核再被 render_guard
+            // 推拉）。回退到 other 目标，至少与包级策略保持一致。
+            let eff_cpus = if cpus.trim().is_empty() {
+                if other.trim().is_empty() { continue; }
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    crate::warn!("config: empty cpus key in comm, fallback to other ({})", other);
+                }
+                other.as_str()
+            } else {
+                cpus
+            };
             for nv in names.members() {
                 if let Some(name) = nv.as_str() {
                     if name.trim().is_empty() {
                         continue;
                     }
-                    thread_rules.push((cpus.to_string(), name.to_string(), rule_prio(name)));
+                    thread_rules.push((eff_cpus.to_string(), name.to_string(), rule_prio(name)));
                 }
             }
         }
@@ -189,11 +196,15 @@ pub struct AppConfig {
     /// λmod：基于拉格朗日乘子 + perf_event 实测的绑核求解（默认 true）。
     /// 开启时取代 load_aware 的 tick 启发式
     pub lagrange_enable: bool,
+    /// 未收录应用的自动分配缓存开关（features.auto-for-none，默认 true）
+    pub auto_for_none: bool,
     /// 精确包名 → rules 下标列表。线程规则匹配原本对每个线程线性遍历全部规则，
     /// 千级线程 × 数百规则在首次全量 apply 时是百万次字符串比较。建索引后
     /// 每线程只看自己包名的规则，复杂度降到 O(该包规则数)。
-    /// 仅对精确 pkg 建索引（rule_match 内部就是精确比较），含通配的 pkg 不进索引。
+    /// 含通配的 pkg 不进精确索引，另放 wild_rule_indices 走 fnmatch 兜底。
     pub rule_index: std::collections::HashMap<String, Vec<usize>>,
+    /// 含通配符的包级/线程规则下标
+    pub wild_rule_indices: Vec<usize>,
 }
 
 impl AppConfig {
@@ -202,12 +213,16 @@ impl AppConfig {
     pub fn rebuild_rule_index(&mut self) {
         let mut index: std::collections::HashMap<String, Vec<usize>> =
             std::collections::HashMap::new();
+        let mut wild_idx = Vec::new();
         for (i, r) in self.rules.iter().enumerate() {
-            if !r.pkg.contains('*') && !r.pkg.contains('?') && !r.pkg.contains('[') {
+            if r.pkg.contains('*') || r.pkg.contains('?') || r.pkg.contains('[') {
+                wild_idx.push(i);
+            } else {
                 index.entry(r.pkg.clone()).or_default().push(i);
             }
         }
         self.rule_index = index;
+        self.wild_rule_indices = wild_idx;
     }
 
     /// 取某包名的规则下标切片，未命中返回空
@@ -268,6 +283,7 @@ impl AppConfig {
         }
 
         let ebpf = root["features"]["ebpf"].as_bool().unwrap_or(false);
+        let auto_for_none = root["features"]["auto-for-none"].as_bool().unwrap_or(true);
         let foreground_aware = root["features"]["foreground"].as_bool().unwrap_or(true);
         let load_aware = root["features"]["load_aware"].as_bool().unwrap_or(true);
         let notify_scheduler = root["features"]["notify_scheduler"].as_bool().unwrap_or(true);
@@ -295,13 +311,8 @@ impl AppConfig {
 
         for e in entries.members() {
             let Some(pe) = parse_entry(e) else { continue };
-            let def = pe.packages[0].clone();
-
-            for pk in &pe.packages {
-                pkg_set.insert(pk.clone());
-                if pk.contains('*') || pk.contains('?') { wild.push(pk.clone()); }
-            }
-
+            // 多包名规则：每个包名都要生成完整规则，此前只给 packages[0] 生成，
+            // 次包名只进 pkg_set 却没有任何 Rule，线程匹配时永远落空。
             let other_set = crate::cpuset::from_range(&pe.other_cpus);
             let other_dir = other_set.to_range_string();
             let other_cpuset_dir = if topo.cpuset_enabled {
@@ -312,16 +323,25 @@ impl AppConfig {
             } else {
                 String::new()
             };
-            rules.push(Rule { pkg: def.clone(), thread: String::new(), cpus: pe.other_cpus, prio: 200, cpuset_dir: other_cpuset_dir });
-
-            for (cpus, name, prio) in &pe.thread_rules {
+            for pk in &pe.packages {
+                pkg_set.insert(pk.clone());
+                if pk.contains('*') || pk.contains('?') || pk.contains('[') { wild.push(pk.clone()); }
                 rules.push(Rule {
-                    pkg: def.clone(),
-                    thread: name.clone(),
-                    cpus: cpus.clone(),
-                    prio: *prio,
-                    cpuset_dir: String::new(),
+                    pkg: pk.clone(),
+                    thread: String::new(),
+                    cpus: pe.other_cpus.clone(),
+                    prio: 200,
+                    cpuset_dir: other_cpuset_dir.clone(),
                 });
+                for (cpus, name, prio) in &pe.thread_rules {
+                    rules.push(Rule {
+                        pkg: pk.clone(),
+                        thread: name.clone(),
+                        cpus: cpus.clone(),
+                        prio: *prio,
+                        cpuset_dir: String::new(),
+                    });
+                }
             }
         }
 
@@ -330,8 +350,9 @@ impl AppConfig {
             rules, pkg_set, wild, mtime: mt, ebpf, topo: topo.clone(),
             asoul_ignore: HashSet::new(),
             foreground_aware, load_aware, notify_scheduler,
-            blacklist, render_guard, min_cpus, lagrange_enable,
+            blacklist, render_guard, min_cpus, lagrange_enable, auto_for_none,
             rule_index: std::collections::HashMap::new(),
+            wild_rule_indices: Vec::new(),
         };
         cfg.apply_blacklist();
         cfg.apply_asoul_ignore();
@@ -339,9 +360,12 @@ impl AppConfig {
         Some(cfg)
     }
 
-    /// 该包是否存在线程级规则
+    /// 该包是否存在线程级规则（含 :suffix 子进程按 base_pkg 判定）
     pub fn pkg_has_thread_rules(&self, pkg: &str) -> bool {
-        self.rules.iter().any(|r| !r.thread.is_empty() && fnmatch(&r.pkg, pkg))
+        let base = pkg.split(':').next().unwrap_or(pkg);
+        self.rules.iter().any(|r| {
+            !r.thread.is_empty() && (fnmatch(&r.pkg, pkg) || (base != pkg && fnmatch(&r.pkg, base)))
+        })
     }
 
     /// 应用用户黑名单：从规则/包名/通配中彻底剔除，使其不被任何路径选中。
@@ -396,19 +420,27 @@ pub mod cache {
         let data = match fs::read_to_string(FILE) { Ok(x) => x, Err(_) => return };
         let root = match json::parse(&data) { Ok(x) => x, Err(_) => return };
         if !root.is_array() { return; }
+        // 配置里已有规则优先；逆序遍历让缓存文件中靠后的条目生效（最新），
+        // 并按包名去重，避免 merge_cache 多次触发时重复追加规则。
+        let mut existing: HashSet<String> = rules.iter().map(|r| r.pkg.clone()).collect();
         let mut seen_pkgs = HashSet::new();
-        for entry in root.members() {
+        let mut added = 0usize;
+        for entry in root.members().rev() {
             let Some(pe) = super::parse_entry(entry) else { continue };
             let def = pe.packages[0].clone();
-            // 去重：同名包只保留最后一条（最新）
             if !seen_pkgs.insert(def.clone()) { continue; }
-            for pk in &pe.packages { set.insert(pk.clone()); }
-            rules.push(Rule { pkg: def.clone(), thread: String::new(), cpus: pe.other_cpus, prio: 200, cpuset_dir: String::new() });
-            for (cpus, name, prio) in &pe.thread_rules {
-                rules.push(Rule { pkg: def.clone(), thread: name.clone(), cpus: cpus.clone(), prio: *prio, cpuset_dir: String::new() });
+            for pk in &pe.packages {
+                if existing.contains(pk) { continue; }
+                set.insert(pk.clone());
+                rules.push(Rule { pkg: pk.clone(), thread: String::new(), cpus: pe.other_cpus.clone(), prio: 200, cpuset_dir: String::new() });
+                for (cpus, name, prio) in &pe.thread_rules {
+                    rules.push(Rule { pkg: pk.clone(), thread: name.clone(), cpus: cpus.clone(), prio: *prio, cpuset_dir: String::new() });
+                }
+                existing.insert(pk.clone());
+                added += 1;
             }
         }
-        info!("cache entries loaded: {}", seen_pkgs.len());
+        info!("cache entries loaded: {}", added);
     }
 
     /// 用 JSON 库读写 cache，按包名去重覆盖（避免无限膨胀）

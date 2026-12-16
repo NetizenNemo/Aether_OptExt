@@ -75,12 +75,12 @@ impl Drop for BpfCtx {
 }
 
 #[cfg(not(target_os = "android"))]
-pub fn probe(_enable: bool) -> BpfCtx {
+pub fn probe(_enable: bool, _notify_scheduler: bool) -> BpfCtx {
     BpfCtx::empty()
 }
 
 #[cfg(target_os = "android")]
-pub fn probe(enable: bool) -> BpfCtx {
+pub fn probe(enable: bool, notify_scheduler: bool) -> BpfCtx {
     if !enable { return BpfCtx::empty(); }
 
     let elf_data = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/ebpf_target.o"));
@@ -129,8 +129,13 @@ pub fn probe(enable: bool) -> BpfCtx {
     let exec_ok = attach(&mut bpf, "sched_process_exec", "sched", true);
     let exit_ok = attach(&mut bpf, "sched_process_exit", "sched", true);
     attach(&mut bpf, "task_rename", "task", false); // rename 可选
-    // 前台感知可选：失败仅降级为无 fg_hint 通知，不影响绑核主链路
-    let fg_ok = attach(&mut bpf, "cgroup_attach_task", "cgroup", false);
+    // 前台感知可选：失败仅降级为无 fg_hint 通知，不影响绑核主链路；
+    // notify_scheduler 关闭时不挂 cgroup_attach_task，省掉无用的 tracepoint 开销
+    let fg_ok = if notify_scheduler {
+        attach(&mut bpf, "cgroup_attach_task", "cgroup", false)
+    } else {
+        false
+    };
 
     if !(fork_ok && exec_ok && exit_ok) {
         crate::warn!("[ebpf] required tracepoints failed, fallback to /proc polling");
@@ -274,13 +279,13 @@ fn offsets_inject(bpf: &mut Ebpf) -> bool {
 
     let offsets = (|| {
         let fork_fields = tracepoint_parse(root, "sched", "sched_process_fork")?;
-        let rename_fields = tracepoint_parse(root, "task", "task_rename")?;
-        // cgroup_attach_task 缺失时置 0，内核态据此跳过前台 hook（不影响绑核主链路）
+        // task_rename / cgroup_attach_task 均为可选 tracepoint，缺失时偏移置 0 不影响主链路
+        let rename_fields = tracepoint_parse(root, "task", "task_rename").unwrap_or_default();
         let cg = tracepoint_parse(root, "cgroup", "cgroup_attach_task").unwrap_or_default();
         Some(EbpfOffsets {
             fork_child_pid: *fork_fields.get("child_pid")?,
             fork_child_comm: *fork_fields.get("child_comm")?,
-            rename_newcomm: *rename_fields.get("newcomm")?,
+            rename_newcomm: rename_fields.get("newcomm").copied().unwrap_or(0),
             cg_dst_id: cg.get("dst_id").copied().unwrap_or(0),
             cg_pid: cg.get("pid").copied().unwrap_or(0),
         })

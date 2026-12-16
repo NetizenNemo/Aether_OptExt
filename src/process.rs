@@ -29,7 +29,10 @@ pub fn scan_unknown(set: &HashSet<String>, wild: &[String]) -> Vec<(i32, String,
         let cl = match fs::read_to_string(entry.path().join("cmdline")) { Ok(c) => c, Err(_) => continue };
         let pkg = cl.split('\0').next().unwrap_or("").trim_end_matches('\0').to_string();
         if pkg.is_empty() || pkg.contains('/') || !pkg.contains('.') { continue; }
-        if set.contains(&pkg) || wild.iter().any(|w| fnmatch(w, &pkg)) { continue; }
+        // :suffix 子进程按 base_pkg 判定：主包已配置/已通配时不应被当成未知应用写入缓存
+        let base = pkg.split(':').next().unwrap_or(&pkg);
+        if set.contains(&pkg) || set.contains(base)
+            || wild.iter().any(|w| fnmatch(w, &pkg) || fnmatch(w, base)) { continue; }
         if let Ok(st) = fs::read_to_string(entry.path().join("status")) {
             let mut is_user = false;
             for line in st.lines() {

@@ -88,7 +88,9 @@ if [ -n "$P1_CORE" ] && [ -n "$P2_CORE" ]; then
 elif [ -n "$P1_CORE" ]; then
     P_CORE="$P1_CORE"
 else
-    P_CORE="$P2_CORE"
+    # 2 层 SOC 无中核：{p_core} 回退到最高性能层，避免占位符展开为空
+    # 导致所有 {p_core} 线程规则被静默丢弃（6+2 设备上渲染/解码线程全部退回小核）
+    P_CORE="$HP_CORE"
 fi
 
 ui_print "- CPU: hp=$HP_CORE p2=$P2_CORE p1=$P1_CORE e=$E_CORE all=$ALL_CORE"

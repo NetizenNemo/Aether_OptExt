@@ -87,7 +87,13 @@ pub struct ProcCache {
     /// 做免 fd 预筛选（千级线程即千次文件读），而线程负载特征不会在
     /// 秒级内剧变，故每 LAGRANGE_TICK_DIV 个周期推进一次
     lambda_round: u8,
+    /// eBPF 非受控 pid 负缓存：comm 截断碰撞/未命中时避免反复读 /proc
+    neg_pids: HashMap<i32, Instant>,
 }
+
+/// 负缓存 TTL 与容量上限
+const NEG_PID_TTL_SECS: u64 = 60;
+const NEG_PID_CAP: usize = 4096;
 
 impl ProcCache {
     pub fn new() -> Self {
@@ -99,6 +105,7 @@ impl ProcCache {
             bg_cache: HashMap::new(),
             bg_cache_at: None,
             lambda_round: 0,
+            neg_pids: HashMap::new(),
         }
     }
 
@@ -111,14 +118,22 @@ impl ProcCache {
         self.bg_cache.clear();
         self.bg_cache_at = None;
         self.lambda_round = 0;
+        self.neg_pids.clear();
     }
 
     /// 删除 tid，若该 pid 下无线程则清理 pkgs[pid]
     pub fn task_del(&mut self, tid: i32) {
+        self.neg_pids.remove(&tid);
         let pid = self.tasks.remove(&tid).map(|t| t.pid);
         if let Some(pid) = pid {
             self.pkgs_purge(pid);
         }
+    }
+
+    /// exec 后清掉该 pid 的包名/负缓存，让下次事件重新解析
+    pub fn forget_pid(&mut self, pid: i32) {
+        self.pkgs.remove(&pid);
+        self.neg_pids.remove(&pid);
     }
 
     fn pkgs_purge(&mut self, pid: i32) {
@@ -127,15 +142,46 @@ impl ProcCache {
         }
     }
 
-    /// eBPF 专用：pkgs 缓存命中优先，否则 comm_to_pkg 匹配后缓存
+    /// eBPF 专用：pkgs 缓存命中优先；未命中先读 cmdline 校验（避免 15 字节 comm
+    /// 截断同前缀误配），再回退 comm_to_pkg；都失败则写入短 TTL 负缓存
     pub fn pkg_lookup_comm(&mut self, pid: i32, comm: &str, cfg: &config::AppConfig) -> Option<(String, bool)> {
         if let Some((pkg, htr)) = self.pkgs.get(&pid).cloned() {
             return Some((pkg, htr));
         }
-        let pkg = crate::bpf::comm_to_pkg(comm, cfg)?;
-        let has_thread_rules = cfg.pkg_has_thread_rules(&pkg);
-        self.pkgs.insert(pid, (pkg.clone(), has_thread_rules));
-        Some((pkg, has_thread_rules))
+        if let Some(t) = self.neg_pids.get(&pid) {
+            if t.elapsed() < Duration::from_secs(NEG_PID_TTL_SECS) {
+                return None;
+            }
+            self.neg_pids.remove(&pid);
+        }
+        let pkg = match crate::process::read_cmdline(pid) {
+            // cmdline 可读：以真实包名为准；未命中说明不是受控应用（或路径），
+            // 不再回退 comm 猜测，避免截断碰撞误绑系统进程
+            Some(p) => {
+                let base = p.split(':').next().unwrap_or(&p).to_string();
+                let known = cfg.pkg_set.contains(&p) || cfg.pkg_set.contains(&base)
+                    || cfg.wild.iter().any(|w| {
+                        config::fnmatch(w, &p) || config::fnmatch(w, &base)
+                    });
+                if known { Some(p) } else { None }
+            }
+            // cmdline 不可读时才回退 comm 反查
+            None => crate::bpf::comm_to_pkg(comm, cfg),
+        };
+        match pkg {
+            Some(pkg) => {
+                let has_thread_rules = cfg.pkg_has_thread_rules(&pkg);
+                self.pkgs.insert(pid, (pkg.clone(), has_thread_rules));
+                Some((pkg, has_thread_rules))
+            }
+            None => {
+                if self.neg_pids.len() >= NEG_PID_CAP {
+                    self.neg_pids.clear();
+                }
+                self.neg_pids.insert(pid, Instant::now());
+                None
+            }
+        }
     }
 
     /// 计算并应用线程亲和性，trust_comm=false 时忽略 comm 走 fallback（FORK 继承场景）
@@ -246,9 +292,26 @@ impl ProcCache {
             }
         };
 
+        // 动态目标同样受 min_cpus 保护（此前只作用于 thread_affinity 首次匹配，
+        // load_aware 空闲收缩会把线程压到 e_core 而绕过 min_cpus）
+        let ensure_min = |want: CpuSet| -> CpuSet {
+            if cfg.min_cpus <= 1 || want.count() >= cfg.min_cpus { return want; }
+            let online = topo.online_cpus_public();
+            let mut out = want;
+            for extra in [
+                topo.p_core.intersection(&online),
+                topo.hp_core.intersection(&online),
+                online,
+            ] {
+                if out.count() >= cfg.min_cpus { break; }
+                out.or(&extra);
+            }
+            out
+        };
+
         // 后台降档（经 guard，避免渲染线程在 cached 瞬间被打进小核）
         if cfg.foreground_aware && is_bg {
-            let want = clamp(e, guard(topo.e_core));
+            let want = clamp(e, ensure_min(guard(topo.e_core)));
             if want.count() > 0 && want != e.cpus {
                 e.cpus = want;
                 e.cpuset_dir = ensure_cpuset_dir(&want, topo);
@@ -263,7 +326,7 @@ impl ProcCache {
         if crate::lagrange::active() {
             if let Some(t) = crate::lagrange::target_for(tid) {
                 if t.count() > 0 {
-                    let t = clamp(e, guard(t));
+                    let t = clamp(e, ensure_min(guard(t)));
                     if t != e.cpus {
                         e.cpus = t;
                         e.cpuset_dir = ensure_cpuset_dir(&t, topo);
@@ -277,7 +340,7 @@ impl ProcCache {
             if let Some(ticks) = process::read_thread_cpu_time(tid) {
                 if e.prev_ticks > 0 {
                     let load = process::load_level(ticks, e.prev_ticks, elapsed_ticks);
-                    let hp = topo.hp_core.intersection(&topo.present_cpus);
+                    let hp = topo.hp_core.intersection(&topo.online_cpus_public());
                     if load >= 8 && hp.count() > 0 {
                         // 高负载：并入超大核（保留原目标，避免排除已配置的核）
                         desired = e.base_cpus;
@@ -291,7 +354,7 @@ impl ProcCache {
             }
         }
 
-        let desired = clamp(e, guard(desired));
+        let desired = clamp(e, ensure_min(guard(desired)));
         if desired != e.cpus {
             e.cpus = desired;
             e.cpuset_dir = ensure_cpuset_dir(&desired, topo);

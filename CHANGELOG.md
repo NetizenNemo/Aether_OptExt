@@ -1,5 +1,37 @@
 # 更新日志
 
+## 1216-Release
+
+本轮修复 GitHub issue #10 / #11 / #12：多包名规则漏加载、单超大核护栏误伤、共享 L2 归一化、eBPF comm 碰撞、auto-for-none 开关失效、2 层 SOC 空 {p_core} 规则丢失等。
+
+### 修复
+
+- 多包名规则只加载第一个包名
+  `AppConfig::load` 与 `cache::merge` 此前只为 `packages[0]` 生成 Rule，次包名只进 `pkg_set`，导致规则匹配永远落空。现在每个包名都生成完整规则；cache 合并改为逆序、按包名去重并跳过配置已有包，多次 `merge_cache` 不再重复追加。
+- 2 层 SOC 上 `{p_core}` 展开为空导致线程规则整片丢失
+  `parse_entry` 遇到空 cpus 键回退到 `other` 并打一次 warn；`customize.sh` 在无中核时把 `{p_core}` 回退到 `{hp_core}`，避免 6+2 设备上渲染/解码线程全部退回小核。
+- 1+3+4 单超大核触发 `MIN_BIND_CPUS` 护栏
+  `promote_to_perf` 与 `rule_match` 回退路径在 hp_core 不足 2 核时并入 p_core（如 4-7）；`lagrange::tier_target` 顶层单核同样向下并入 p_core。
+- 2+6 双簇共享 L2 导致拉格朗日方向反了
+  改为从 sysfs 读取 `cache/index2/size` 并除以 `shared_cpu_list` 核数得到每核份额，再按顶层归一化（顶层=1.0），`REF_L2_KB` 同步改为 1.0。
+- `rule_prio` 漏判方括号；线程规则未按优先级覆盖
+  `rule_prio` 现在把 `[` 纳入通配判断；`thread_affinity` 按最高优先级规则生效，同优先级取并集。
+- `:suffix` 子进程不匹配主包规则
+  `thread_affinity` 精确包名未命中时回退 `base_pkg`；`scan_unknown` 也按 base_pkg 判断，避免把已配置包的子进程当新应用写入缓存。
+- eBPF comm 截断碰撞
+  `pkg_lookup_comm` 缓存未命中时先读 `/proc/pid/cmdline` 校验，可读但未命中时不再用 comm 猜测；cmdline 不可读才回退 `comm_to_pkg`，并加入 60s 负缓存。
+- `auto-for-none` 开关未读取 / eBPF 模式不自动缓存
+  新增 `auto_for_none` 配置项；eBPF 模式也周期扫描未知应用并刷新白名单与全量状态，不再只能重启进程触发缓存。
+- 动态收缩绕过 `min_cpus`
+  `adjust_target` 的后台降档、λmod 目标与 load_aware 空闲收缩统一经过 `min_cpus` 扩容保护。
+
+### 优化
+
+- `lagrange` 移除无用的 cycles/m_mem 采样，每活跃线程少占 1 个 perf fd（4→3）
+- `notify_scheduler=false` 时跳过 `cgroup_attach_task` tracepoint 挂载
+- `task_rename` tracepoint 缺失不再导致 eBPF 整体回退 proc 轮询
+- 模板中闲鱼/美团/美团外卖的 RenderThread 规则改为 `{p_core},{hp_core}`
+
 ## 1127-Release
 
 本轮是全面加固：修掉三处会静默失效或泄漏资源的缺陷，统一了拓扑检测 source，并把规则匹配、日志写入、λmod 单线程路径的开销压下去。交叉编译与完整打包均通过。

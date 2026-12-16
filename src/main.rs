@@ -165,7 +165,7 @@ fn event_dispatch(event: &bpf::EbpfProcEvent, cfg: &AppConfig,
             }
         }
         bpf::EVENT_EXEC => {
-            pc.pkgs.remove(&pid);
+            pc.forget_pid(pid);
             if !event_apply(pc, bpf_state, tid, pid, &comm, cfg, true) {
                 pc.task_del(tid);
                 bpf::applied_del(bpf_state, tid);
@@ -334,6 +334,23 @@ fn acquire_instance_lock() -> bool {
     true
 }
 
+/// 扫描未知用户应用并写入自动分配缓存，合并进 cfg。返回 (新应用数, 实际保存数)
+fn auto_assign(cfg: &mut AppConfig, big: &str, mid1: &str, mid2: &str, little: &str) -> (usize, usize) {
+    let unknown = process::scan_unknown(&cfg.pkg_set, &cfg.wild);
+    let new_pkgs: Vec<String> = unknown.iter()
+        .filter(|(_, pkg, _)| !config::cache::is_blacklisted(pkg))
+        .filter(|(_, pkg, _)| !cfg.in_blacklist(pkg))
+        .filter(|(_, pkg, _)| !cfg.asoul_ignore.contains(pkg))
+        .map(|(_, pkg, _)| pkg.clone()).collect();
+    if new_pkgs.is_empty() { return (0, 0); }
+    for pkg in &new_pkgs {
+        info!("new app detected: {}", pkg);
+    }
+    let n = cache::save_batch(&new_pkgs, &unknown, big, mid1, mid2, little, &cfg.blacklist);
+    cfg.merge_cache();
+    (new_pkgs.len(), n)
+}
+
 fn main() {
     if !acquire_instance_lock() {
         eprintln!("[Aether] another instance is running, exit");
@@ -400,7 +417,7 @@ fn main() {
     }
 
     // eBPF 初始化
-    let mut bpf_state = bpf::probe(cfg.ebpf);
+    let mut bpf_state = bpf::probe(cfg.ebpf, cfg.notify_scheduler);
     // 白名单容量须与 ebpf/src/main.rs MAP_CAPACITY 一致 (8192): 668 包 × 前后缀 ≈ 1336 键
     let mut comm_capacity = 8192u32;
     let mut need_full_scan = true;
@@ -413,20 +430,12 @@ fn main() {
     let mut proc_state = ProcState::new();
     let mut cache_scan = 0i32;
 
-    // 启动时自动分配 (两模式共用)
-    let unknown = process::scan_unknown(&cfg.pkg_set, &cfg.wild);
-    let new_pkgs: Vec<String> = unknown.iter()
-        .filter(|(_, pkg, _)| !config::cache::is_blacklisted(pkg))
-        .filter(|(_, pkg, _)| !cfg.in_blacklist(pkg))
-        .filter(|(_, pkg, _)| !cfg.asoul_ignore.contains(pkg))
-        .map(|(_, pkg, _)| pkg.clone()).collect();
-    if !new_pkgs.is_empty() {
-        for pkg in &new_pkgs {
-            info!("new app detected: {}", pkg);
+    // 启动时自动分配 (两模式共用)；auto-for-none 关闭时不扫描/不写缓存
+    if cfg.auto_for_none {
+        let (cnt, saved) = auto_assign(&mut cfg, &big, &mid1, &mid2, &little);
+        if cnt > 0 {
+            info!("auto-assign done: {} apps (saved {})", cnt, saved);
         }
-        let n = cache::save_batch(&new_pkgs, &unknown, &big, &mid1, &mid2, &little, &cfg.blacklist);
-        cfg.merge_cache();
-        info!("auto-assign done: {} apps (saved {})", new_pkgs.len(), n);
     }
 
     info!("mode: {}", if bpf_state.ok { "eBPF event-driven" } else { "proc polling" });
@@ -484,6 +493,23 @@ fn main() {
                 info!("eBPF: 全量扫描完成 ({} 进程)", proc_state.cache.pkgs.len());
             }
 
+            // eBPF 模式也要周期扫描未知应用：此前只在启动时自动分配一次，
+            // 运行中新启动的应用永远不会进缓存，只能手动重启进程
+            if cfg.auto_for_none {
+                cache_scan += 1;
+                if cache_scan >= 120 {
+                    cache_scan = 0;
+                    let (cnt, saved) = auto_assign(&mut cfg, &big, &mid1, &mid2, &little);
+                    if cnt > 0 {
+                        info!("eBPF: cache updated ({} new apps, saved {})", cnt, saved);
+                        if bpf::comm_map_init(&mut bpf_state, &cfg.pkg_set, &mut comm_capacity) {
+                            info!("eBPF: 白名单容量不足, 部分包名无法即时发现 (需 {} 键)", cfg.pkg_set.len() * 2);
+                        }
+                        full_scan(&cfg, &mut proc_state.cache, &mut bpf_state);
+                    }
+                }
+            }
+
             // 收事件 (阻塞 1s, 事件驱动日常零 /proc 读)
             match bpf_state.event_rx.recv_timeout(Duration::from_secs(1)) {
                 Ok(event) => {
@@ -528,25 +554,17 @@ fn main() {
                 force_sync = false;
             }
 
-            // 未知应用自动分配：每 120 轮(4 分钟) 或 进程数增长时
-            cache_scan += 1;
-            let mut si: libc::sysinfo = unsafe { std::mem::zeroed() };
-            let procs_now = if unsafe { libc::sysinfo(&mut si) } == 0 { si.procs as i32 } else { -1 };
-            if cache_scan >= 120 || (procs_now > proc_state.last_proc_count) {
-                cache_scan = 0;
-                let u = process::scan_unknown(&cfg.pkg_set, &cfg.wild);
-                let new_pkgs: Vec<String> = u.iter()
-                    .filter(|(_, pkg, _)| !config::cache::is_blacklisted(pkg))
-                    .filter(|(_, pkg, _)| !cfg.in_blacklist(pkg))
-                    .filter(|(_, pkg, _)| !cfg.asoul_ignore.contains(pkg))
-                    .map(|(_, pkg, _)| pkg.clone()).collect();
-                if !new_pkgs.is_empty() {
-                    for pkg in &new_pkgs {
-                        info!("new app detected: {}", pkg);
+            // 未知应用自动分配：每 120 轮(4 分钟) 或 进程数增长时（受 auto-for-none 开关控制）
+            if cfg.auto_for_none {
+                cache_scan += 1;
+                let mut si: libc::sysinfo = unsafe { std::mem::zeroed() };
+                let procs_now = if unsafe { libc::sysinfo(&mut si) } == 0 { si.procs as i32 } else { -1 };
+                if cache_scan >= 120 || (procs_now > proc_state.last_proc_count) {
+                    cache_scan = 0;
+                    let (cnt, saved) = auto_assign(&mut cfg, &big, &mid1, &mid2, &little);
+                    if cnt > 0 {
+                        info!("cache updated ({} new apps, saved {})", cnt, saved);
                     }
-                    let n = cache::save_batch(&new_pkgs, &u, &big, &mid1, &mid2, &little, &cfg.blacklist);
-                    cfg.merge_cache();
-                    info!("cache updated ({} new apps)", n);
                 }
             }
 

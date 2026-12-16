@@ -29,22 +29,86 @@ pub(crate) fn is_render_thread(thread: &str) -> bool {
 
 /// 将目标提升到高性能核集合（hp_core ∪ p_core，取在线部分），
 /// 保证渲染线程至少能拿到性能核；集合为空时原样返回
-pub(crate) fn promote_to_perf(cpus: CpuSet, topo: &CpuTopology) -> CpuSet {
-    let mut perf = topo.hp_core.intersection(&topo.online_cpus_public());
+pub(crate) fn promote_to_perf(mut cpus: CpuSet, topo: &CpuTopology) -> CpuSet {
+    let online = topo.online_cpus_public();
+    let mut perf = topo.hp_core.intersection(&online);
     if perf.count() == 0 {
-        perf = topo.p_core.intersection(&topo.online_cpus_public());
+        perf = topo.p_core.intersection(&online);
     }
     if perf.count() == 0 {
         return cpus;
     }
     // 仅在原目标与性能核无交集时才升级，避免破坏用户已配好的合法组合
     let overlap = cpus.intersection(&perf);
-    if overlap.count() > 0 {
-        return cpus;
+    if overlap.count() == 0 {
+        cpus.or(&perf);
     }
-    let mut out = cpus;
-    out.or(&perf);
-    out
+    // 1+3+4 单超大核架构：hp_core 只有 1 核，不足 MIN_BIND_CPUS 时并入 p_core，
+    // 否则 MIN_BIND_CPUS 护栏会把渲染线程整条丢弃（返回 None）
+    if cpus.count() < MIN_BIND_CPUS {
+        let p = topo.p_core.intersection(&online);
+        if p.count() > 0 { cpus.or(&p); }
+        if cpus.count() < MIN_BIND_CPUS { cpus.or(&online); }
+    }
+    cpus
+}
+
+/// 线程规则匹配：取最高优先级（同优先级取并集），不同优先级按高覆盖低
+fn match_thread_rules(indices: &[&[usize]], wild: &[usize], pkg: &str, base: &str,
+    thread: &str, cfg: &AppConfig) -> Option<CpuSet>
+{
+    let mut best_prio = i32::MIN;
+    let mut cpus = CpuSet::new();
+    let mut matched = false;
+    for &i in indices.iter().flat_map(|s| s.iter()).chain(wild.iter()) {
+        let rule = &cfg.rules[i];
+        if rule.thread.is_empty() { continue; }
+        if rule.pkg.contains('*') || rule.pkg.contains('?') || rule.pkg.contains('[') {
+            if !(config::fnmatch(&rule.pkg, pkg)
+                || (base != pkg && config::fnmatch(&rule.pkg, base))) { continue; }
+        }
+        if config::fnmatch(&rule.thread, thread) {
+            if rule.prio > best_prio {
+                best_prio = rule.prio;
+                cpus = cpuset_from_rule(rule);
+                matched = true;
+            } else if rule.prio == best_prio {
+                cpus.or(&cpuset_from_rule(rule));
+            }
+        }
+    }
+    if matched { Some(cpus) } else { None }
+}
+
+/// 包级 fallback 规则匹配（同 pkg 多条 other 取并集）
+fn match_package_rules(indices: &[&[usize]], wild: &[usize], pkg: &str, base: &str,
+    cfg: &AppConfig, topo: &CpuTopology) -> Option<(CpuSet, String)>
+{
+    let mut cpus = CpuSet::new();
+    let mut cpuset_dir = String::new();
+    let mut fallback_seen = false;
+    let mut any = false;
+    for &i in indices.iter().flat_map(|s| s.iter()).chain(wild.iter()) {
+        let rule = &cfg.rules[i];
+        if !rule.thread.is_empty() { continue; }
+        if rule.pkg.contains('*') || rule.pkg.contains('?') || rule.pkg.contains('[') {
+            if !(config::fnmatch(&rule.pkg, pkg)
+                || (base != pkg && config::fnmatch(&rule.pkg, base))) { continue; }
+        }
+        any = true;
+        cpus.or(&cpuset_from_rule(rule));
+        if !fallback_seen {
+            cpuset_dir = if rule.cpuset_dir.is_empty() {
+                ensure_cpuset_dir(&cpus, topo)
+            } else {
+                rule.cpuset_dir.clone()
+            };
+            fallback_seen = true;
+        } else {
+            cpuset_dir.clear();
+        }
+    }
+    if any { Some((cpus, cpuset_dir)) } else { None }
 }
 
 /// 包级目标扩容：核数不足 min_cpus 时按 p_core → hp_core 顺序并入在线部分。
@@ -84,45 +148,33 @@ pub fn thread_affinity(pkg: &str, thread: &str, cfg: &AppConfig, topo: &CpuTopol
     let mut cpuset_dir = String::new();
     let mut matched = false;
 
-    // 用包名索引替代全量遍历：rule_match 内部本就是精确 pkg 比较，
-    // 索引里只放精确包名规则，遍历量与全量规则数解耦
-    let indices = cfg.rule_indices(pkg);
+    // 包名匹配：精确 pkg 优先；没有则回退 base_pkg（:suffix 子进程命中主包规则）。
+    // 索引只放精确包名规则，含通配的包名规则单独在 wild_rule_indices 里走 fnmatch。
+    let base = pkg.split(':').next().unwrap_or(pkg);
+    let idx_exact = cfg.rule_indices(pkg);
+    let idx_base: &[usize] = if base != pkg { cfg.rule_indices(base) } else { &[] };
+    let wild = &cfg.wild_rule_indices;
 
     if !thread.is_empty() {
-        for &i in indices {
-            let rule = &cfg.rules[i];
-            if rule.thread.is_empty() {
-                continue;
-            }
-            if config::fnmatch(&rule.thread, thread) {
-                cpus.or(&cpuset_from_rule(rule));
-                matched = true;
-            }
-        }
-        // 按合并后的 CPU 集合重算 cpuset 目录，确保与亲和性一致
-        if matched {
+        let hit = match_thread_rules(&[idx_exact], wild, pkg, base, thread, cfg)
+            .or_else(|| if base != pkg {
+                match_thread_rules(&[idx_base], wild, pkg, base, thread, cfg)
+            } else { None });
+        if let Some(c) = hit {
+            cpus = c;
+            matched = true;
             cpuset_dir = ensure_cpuset_dir(&cpus, topo);
         }
     }
 
     if !matched {
-        let mut fallback_seen = false;
-        for &i in indices {
-            let rule = &cfg.rules[i];
-            if !rule.thread.is_empty() {
-                continue;
-            }
-            cpus.or(&cpuset_from_rule(rule));
-            if !fallback_seen {
-                cpuset_dir = if rule.cpuset_dir.is_empty() {
-                    ensure_cpuset_dir(&cpus, topo)
-                } else {
-                    rule.cpuset_dir.clone()
-                };
-                fallback_seen = true;
-            } else {
-                cpuset_dir.clear();
-            }
+        let hit = match_package_rules(&[idx_exact], wild, pkg, base, cfg, topo)
+            .or_else(|| if base != pkg {
+                match_package_rules(&[idx_base], wild, pkg, base, cfg, topo)
+            } else { None });
+        if let Some((c, d)) = hit {
+            cpus = c;
+            cpuset_dir = d;
         }
     }
 
@@ -161,15 +213,26 @@ pub fn thread_affinity(pkg: &str, thread: &str, cfg: &AppConfig, topo: &CpuTopol
         }
     }
 
-    // 2) 最小核数：单核目标在负载波动下易饿死线程，拒绝并回退包级/全核
+    // 2) 最小核数：单核目标在负载波动下易饿死线程，拒绝并回退
     if cpus.count() < MIN_BIND_CPUS {
         crate::warn!("safety: '{}' (pkg {}) target {} has < {} cpus, skipped",
             thread, pkg, cpus.to_range_string(), MIN_BIND_CPUS);
-        // 单核目标不可靠：渲染线程给性能核，其余给全部在线核
+        // 单核目标不可靠：渲染线程提升到性能核；非渲染线程（如 1+3+4 的
+        // {hp_core} 单超大核目标）按 p_core → hp_core 并入，而不是直接放全核
         let fallback = if cfg.render_guard && is_render_thread(thread) {
             promote_to_perf(cpus, topo)
         } else {
-            topo.online_cpus_public()
+            let online = topo.online_cpus_public();
+            let mut f = cpus;
+            for extra in [
+                topo.p_core.intersection(&online),
+                topo.hp_core.intersection(&online),
+                online,
+            ] {
+                if f.count() >= MIN_BIND_CPUS { break; }
+                f.or(&extra);
+            }
+            f
         };
         if fallback.count() >= MIN_BIND_CPUS {
             cpus = fallback;

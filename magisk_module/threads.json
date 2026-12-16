@@ -2559,7 +2559,7 @@
       "cpuset": {
         "other": "{e_core},{p_core}",
         "comm": {
-          "{p_core}": [
+          "{p_core},{hp_core}": [
             "RenderThread",
             "1.ui",
             "taobao.idlefish",
@@ -2585,7 +2585,7 @@
       "cpuset": {
         "other": "{e_core},{p_core}",
         "comm": {
-          "{p_core}": [
+          "{p_core},{hp_core}": [
             "RenderThread",
             "sankuai.meituan",
             "TTE-keyAgreemen"
@@ -5503,7 +5503,7 @@
       "cpuset": {
         "other": "{e_core},{p_core}",
         "comm": {
-          "{p_core}": [
+          "{p_core},{hp_core}": [
             "RenderThread",
             "tuan.takeoutnew",
             "J*"

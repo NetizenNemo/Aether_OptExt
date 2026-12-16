@@ -31,18 +31,15 @@ const ETA_TIER: f64 = 0.1;
 /// λ 单调漂移而无法收敛（实测 λ[1] 两小时从 0.55 涨到 6.6）。
 
 const REF_MISS: f64 = 0.05;
-const REF_L2_KB: f64 = 1024.0;
+/// L2 已按顶层每核份额归一化（顶层 = 1.0），基准也取 1.0
+const REF_L2_KB: f64 = 1.0;
 const TEMP: f64 = 0.1;
 const FLOAT_EPS: f64 = 1e-12;
-
-/// 观测窗口的兜底上限：单核 L2 未知时按 512KB 估
-const DEFAULT_L2_KB: f64 = 512.0;
 
 static PERF_EVENT_IOC_ENABLE: u64 = 0x2400;
 const PERF_TYPE_HARDWARE: u32 = 0;
 const PERF_TYPE_RAW: u32 = 4;
 const PERF_COUNT_HW_INSTRUCTIONS: u64 = 0;
-const PERF_COUNT_HW_CPU_CYCLES: u64 = 1;
 /// x86 Intel 的 LLC 事件编码（PERF_TYPE_RAW）
 const X86_LL_CACHE_RD: u64 = 0x0036;
 const X86_LL_CACHE_MISS_RD: u64 = 0x0037;
@@ -120,7 +117,6 @@ impl Default for Congestion {
 
 struct NodeData {
     c_llc: AtomicU64,
-    m_mem: AtomicU64,
     insn_share: AtomicU64,
 }
 
@@ -128,17 +124,39 @@ impl NodeData {
     fn new() -> Self {
         Self {
             c_llc: AtomicU64::new(0.001f64.to_bits()),
-            m_mem: AtomicU64::new(0.001f64.to_bits()),
             insn_share: AtomicU64::new(0f64.to_bits()),
         }
     }
-    fn read(&self) -> (f64, f64, f64) {
+    fn read(&self) -> (f64, f64) {
         (
             f64::from_bits(self.c_llc.load(Ordering::Relaxed)),
-            f64::from_bits(self.m_mem.load(Ordering::Relaxed)),
             f64::from_bits(self.insn_share.load(Ordering::Relaxed)),
         )
     }
+}
+
+/// 解析缓存大小字符串（"12288K" / "12M"）为 KB
+fn parse_cache_kb(s: &str) -> Option<f64> {
+    let s = s.trim();
+    if let Some(x) = s.strip_suffix('K').or_else(|| s.strip_suffix('k')) {
+        x.trim().parse::<f64>().ok()
+    } else if let Some(x) = s.strip_suffix('M').or_else(|| s.strip_suffix('m')) {
+        x.trim().parse::<f64>().ok().map(|v| v * 1024.0)
+    } else {
+        s.parse::<f64>().ok()
+    }
+}
+
+/// 某层每核分摊的 L2 大小（KB）。index2/size 是整簇共享总量，
+/// 除以 shared_cpu_list 核数得到单核份额（2+6 双簇同为 12MB 时按核数区分）。
+fn tier_l2_per_core_kb(cpus: &CpuSet) -> Option<f64> {
+    let cpu = (0..crate::common::CPU_SETSIZE).find(|&c| cpus.is_set(c))?;
+    let base = format!("/sys/devices/system/cpu/cpu{}/cache/index2", cpu);
+    let size = std::fs::read_to_string(format!("{}/size", base)).ok()?;
+    let kb = parse_cache_kb(size.trim())?;
+    let shared = std::fs::read_to_string(format!("{}/shared_cpu_list", base)).ok()?;
+    let n = crate::cpuset::parse_cpu_ranges(shared.trim(), None).count().max(1) as f64;
+    Some((kb / n).max(1.0))
 }
 
 impl Lambda {
@@ -146,22 +164,28 @@ impl Lambda {
     pub fn new(topo: &CpuTopology) -> Option<Self> {
         let online = topo.online_cpus_public();
         // 按实测的完整频率层构建（2+2+4 等 4 层架构不被压成 3 层）。
-        // 顶层给更大 L2 估值，使 sens 项对高性能层形成正确偏好
-        let n_tiers = topo.all_tiers.len();
-        let mut raw: Vec<(CpuSet, f64)> = Vec::new();
-        for (i, set) in topo.all_tiers.iter().enumerate() {
+        // L2 从 sysfs 实测每核份额（共享总量 / shared_cpu_list 核数），
+        // 再按顶层归一化：2+6 两簇同为 12MB 时大核单核份额是 3 倍，重线程才会偏好大核
+        let mut raw: Vec<(CpuSet, Option<f64>)> = Vec::new();
+        for set in topo.all_tiers.iter() {
             let c = set.intersection(&online);
             if c.count() == 0 { continue; }
-            let l2 = if n_tiers > 1 && i == n_tiers - 1 { 1024.0 } else { DEFAULT_L2_KB };
+            let l2 = tier_l2_per_core_kb(&c);
             raw.push((c, l2));
         }
         if raw.len() < 2 { return None; } // 单层设备无分配意义
 
         let total: f64 = raw.iter().map(|(c, _)| c.count() as f64).sum();
         if total <= 0.0 { return None; }
+        let top_per_core = raw.last().and_then(|(_, l)| *l).unwrap_or(0.0);
+        let n_raw = raw.len();
 
-        let tiers: Vec<TierInfo> = raw.into_iter().map(|(cpus, l2)| {
+        let tiers: Vec<TierInfo> = raw.into_iter().enumerate().map(|(i, (cpus, l2_opt))| {
             let rho = cpus.count() as f64 / total;
+            let l2 = match l2_opt {
+                Some(v) if top_per_core > 0.0 => (v / top_per_core).clamp(0.05, 1.0),
+                _ => if i + 1 == n_raw { 1.0 } else { 0.5 },
+            };
             TierInfo { cpus, l2_kb: l2, rho }
         }).collect();
 
@@ -205,7 +229,7 @@ impl Lambda {
     }
 
     /// 单线程：各层权重与最优层
-    fn thread_w(&self, lambdas: &[f64], c_llc: f64, m_mem: f64, insn_share: f64)
+    fn thread_w(&self, lambdas: &[f64], c_llc: f64, insn_share: f64)
         -> (f64, Vec<f64>, usize)
     {
         let k = self.tiers.len();
@@ -214,9 +238,8 @@ impl Lambda {
         // 同一个常数，而 softmax 具有平移不变性 —— 它们对层选择零影响，却因
         // 约束量 s 与层分配解耦而无反馈地单调漂移（实测 λ[1] 1h23min 从 0.002
         // 涨到 0.663 且无回落）。只有 λ[kk]·sens_kk 因 cap_kb 随层变化而真正驱动分配。
-        let _ = m_mem;
         for (kk, t) in self.tiers.iter().enumerate() {
-            let cap_kb = t.l2_kb.max(64.0);
+            let cap_kb = t.l2_kb.max(0.05);
             let pressure = (insn_share * c_llc) / cap_kb;
             let ref_pressure = REF_MISS / REF_L2_KB;
             let sens = (1.0 + pressure / ref_pressure).max(1.0);
@@ -251,8 +274,8 @@ impl Lambda {
         let m = self.m();
         let lambdas: Vec<f64> = (0..m).map(|r| self.read_lambda(r)).collect();
 
-        let snap: Vec<(i32, f64, f64, f64)> = self.nodes.iter()
-            .map(|e| { let (c, mm, ins) = e.value().read(); (*e.key(), c, mm, ins) })
+        let snap: Vec<(i32, f64, f64)> = self.nodes.iter()
+            .map(|e| { let (c, ins) = e.value().read(); (*e.key(), c, ins) })
             .collect();
 
         // 采样轮次作 salt：每轮重新采样，使时间平均收敛到 probs
@@ -262,8 +285,8 @@ impl Lambda {
         let (mut s, assign): (Vec<f64>, Vec<(i32, usize)>) = snap.par_iter()
             .fold(
                 || (vec![0.0f64; m], Vec::new()),
-                |(mut s, mut a), &(tid, c, mm, ins)| {
-                    let (_w, probs, _best) = self.thread_w(&lambdas, c, mm, ins);
+                |(mut s, mut a), &(tid, c, ins)| {
+                    let (_w, probs, _best) = self.thread_w(&lambdas, c, ins);
                     // s[kk] 是各层的「线程数占比」，与 rho[k] 同量纲。
                     // 它不能按指令量加权 —— cap 定义为核心数比例，按线程数配平才可收敛
                     for kk in 0..k {
@@ -364,6 +387,7 @@ impl Lambda {
         // 仅当存在更高层可并入时才做 min_cpus 扩容。
         // 最高性能层通常只有 2 核（如 2+2+4 的 6-7、6+2 的 6-7），若强扩到
         // min_cpus 会并成全核，等于放弃绑定；且该层是性能核，2 核本身合理。
+        // 例外：1+3+4 单超大核顶层只有 1 核，不足 MIN_BIND_CPUS 时向下并入 p_core。
         let is_top = tier + 1 >= self.tiers.len();
         if !is_top {
             let mut idx = tier;
@@ -374,15 +398,21 @@ impl Lambda {
             if out.count() < min_cpus {
                 out.or(&online);
             }
+        } else if out.count() < 2 {
+            let mut idx = tier;
+            while out.count() < 2 && idx > 0 {
+                idx -= 1;
+                out.or(&self.tiers[idx].cpus.intersection(&online));
+            }
+            if out.count() < 2 { out.or(&online); }
         }
         out.intersection(&online)
     }
 
     /// 采样并写入线程指标。insn 为窗口内新增指令数
-    pub fn observe(&self, tid: i32, c_llc: f64, m_mem: f64, insn_share: f64) {
+    pub fn observe(&self, tid: i32, c_llc: f64, insn_share: f64) {
         let nd = self.nodes.entry(tid).or_insert_with(|| Arc::new(NodeData::new()));
         nd.c_llc.store(c_llc.to_bits(), Ordering::Relaxed);
-        nd.m_mem.store(m_mem.to_bits(), Ordering::Relaxed);
         nd.insn_share.store(insn_share.to_bits(), Ordering::Relaxed);
     }
 
@@ -424,11 +454,11 @@ fn pick_tier(tid: i32, probs: &[f64], salt: u64) -> usize {
 // perf_event 采集
 // ============================================================
 /// 每线程的 perf 计数器句柄。
-/// 只保留 4 个真正参与计算的计数器——原先还有一个 CONTEXT_SWITCHES，
-/// 但它的增量算出后即被丢弃（`let _ =`），纯粹浪费一个 fd。
+/// 只保留 3 个真正参与计算的计数器：insn + llc + miss。
+/// cycles/m_mem 算完即被丢弃，去掉可省 1 个 fd/活跃线程。
 pub(crate) struct Handles {
-    insn: i32, cycles: i32, llc: i32, miss: i32,
-    last_insn: u64, last_cycles: u64, last_llc: u64, last_miss: u64,
+    insn: i32, llc: i32, miss: i32,
+    last_insn: u64, last_llc: u64, last_miss: u64,
     /// /proc/{tid}/stat 的 utime+stime，用于免 fd 预筛选
     last_ticks: u64,
     /// ticks 基准是否已建立
@@ -438,7 +468,7 @@ pub(crate) struct Handles {
 }
 
 /// 每线程占用的 fd 数，用于 fd 预算估算
-pub(crate) const FDS_PER_THREAD: usize = 4;
+pub(crate) const FDS_PER_THREAD: usize = 3;
 
 // ---- 拥塞感知阻尼：抑制 λ 振荡 ----
 // 系统变化剧烈时降低学习率 γ，避免过冲。缺失时 λ 会随线程数/负载波动
@@ -466,31 +496,29 @@ const IDLE_RECLAIM_ROUNDS: u8 = 10;
 impl Handles {
     pub(crate) fn new() -> Self {
         Self {
-            insn: -1, cycles: -1, llc: -1, miss: -1,
-            last_insn: 0, last_cycles: 0, last_llc: 0, last_miss: 0,
+            insn: -1, llc: -1, miss: -1,
+            last_insn: 0, last_llc: 0, last_miss: 0,
             last_ticks: 0, ticks_valid: false, idle_rounds: 0,
         }
     }
 
     fn is_open(&self) -> bool { self.insn >= 0 }
 
-    /// 打开 4 个计数器。首轮只校准基准，避免把历史累计值当成增量
+    /// 打开 3 个计数器。首轮只校准基准，避免把历史累计值当成增量
     fn open_fds(&mut self, tid: i32) {
         self.insn = open_hw(tid, PERF_COUNT_HW_INSTRUCTIONS);
-        self.cycles = open_hw(tid, PERF_COUNT_HW_CPU_CYCLES);
         let (l, m) = open_llc(tid);
         self.llc = l; self.miss = m;
         if self.insn >= 0 { self.last_insn = read_u64(self.insn).unwrap_or(0); }
-        if self.cycles >= 0 { self.last_cycles = read_u64(self.cycles).unwrap_or(0); }
         if let Some((l, m)) = read_pair(self.llc, self.miss) { self.last_llc = l; self.last_miss = m; }
         self.idle_rounds = 0;
     }
 
     fn close_fds(&mut self) {
-        for fd in [self.insn, self.cycles, self.llc, self.miss] {
+        for fd in [self.insn, self.llc, self.miss] {
             if fd >= 0 { unsafe { libc::close(fd); } }
         }
-        self.insn = -1; self.cycles = -1; self.llc = -1; self.miss = -1;
+        self.insn = -1; self.llc = -1; self.miss = -1;
     }
 
     /// 标记本轮空闲；连续 IDLE_RECLAIM_ROUNDS 轮后回收 fd
@@ -502,27 +530,23 @@ impl Handles {
         }
     }
 
-    /// 返回 (c_llc, m_mem, delta_insn)；指令计数不可用返回 None
-    fn sample(&mut self) -> Option<(f64, f64, u64)> {
+    /// 返回 (c_llc, delta_insn)；指令计数不可用返回 None
+    fn sample(&mut self) -> Option<(f64, u64)> {
         if self.insn < 0 { return None; }
         let insn = read_u64(self.insn)?;
-        let cycles = read_u64(self.cycles).unwrap_or(0);
         let (llc, miss) = read_pair(self.llc, self.miss).unwrap_or((0, 0));
 
         let d_insn = insn.saturating_sub(self.last_insn);
-        let d_cycles = cycles.saturating_sub(self.last_cycles);
         let d_llc = llc.saturating_sub(self.last_llc);
         let d_miss = miss.saturating_sub(self.last_miss);
 
-        self.last_insn = insn; self.last_cycles = cycles;
+        self.last_insn = insn;
         self.last_llc = llc; self.last_miss = miss;
 
         if d_insn == 0 { return None; }
-        // c_llc = LLC 访问中的 miss 率；m_mem = miss 率 × CPI，反映内存墙程度
+        // c_llc = LLC 访问中的 miss 率
         let c_llc = if d_llc > 0 { (d_miss as f64 / d_llc as f64).min(1.0) } else { 0.001 };
-        let cpi = if d_insn > 0 { (d_cycles as f64 / d_insn as f64).max(0.1) } else { 1.0 };
-        let m_mem = (c_llc * cpi).max(0.001);
-        Some((c_llc, m_mem, d_insn))
+        Some((c_llc, d_insn))
     }
 }
 
@@ -656,7 +680,7 @@ pub fn sample_tids(lm: &Lambda, tids: &[i32], handles: &mut std::collections::Ha
         if alive.contains(tid) { true } else { h.close_fds(); false }
     });
 
-    let mut measured: Vec<(i32, f64, f64, u64)> = Vec::new();
+    let mut measured: Vec<(i32, f64, u64)> = Vec::new();
     let mut total_insn: u64 = 0;
     for &tid in tids {
         let h = handles.entry(tid).or_insert_with(Handles::new);
@@ -680,17 +704,17 @@ pub fn sample_tids(lm: &Lambda, tids: &[i32], handles: &mut std::collections::Ha
             }
         }
         if !h.is_open() { h.open_fds(tid); }
-        if let Some((c, m, d)) = h.sample() {
+        if let Some((c, d)) = h.sample() {
             total_insn = total_insn.saturating_add(d);
-            measured.push((tid, c, m, d));
+            measured.push((tid, c, d));
         }
     }
     if measured.is_empty() { return Vec::new(); }
     let inv = if total_insn > 0 { 1.0 / total_insn as f64 } else { 0.0 };
-    for (tid, c, m, d) in &measured {
-        lm.observe(*tid, *c, *m, (*d as f64) * inv);
+    for (tid, c, d) in &measured {
+        lm.observe(*tid, *c, (*d as f64) * inv);
     }
-    measured.into_iter().map(|(t, _, _, _)| t).collect()
+    measured.into_iter().map(|(t, _, _)| t).collect()
 }
 
 // ============================================================
